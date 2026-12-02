@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 from app.extensions import db
 
+
 class User(db.Model):
     __tablename__ = "users"
     __table_args__ = {"schema": "cafepulse"}
@@ -12,13 +13,12 @@ class User(db.Model):
     phone = db.Column(db.String(20), nullable=True)
     role = db.Column(
         db.Enum("CUSTOMER", "CAFE_OWNER", "ADMIN", name="user_role_enum", schema="cafepulse", create_type=False),
-        default="CUSTOMER"
+        default="CUSTOMER",
     )
     is_active = db.Column(db.Boolean, default=True)
     created_at = db.Column(db.DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     updated_at = db.Column(db.DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
-    # Relationships
     cafes = db.relationship("Cafe", backref="owner", lazy=True, cascade="all, delete-orphan")
     reviews = db.relationship("Review", backref="user", lazy=True, cascade="all, delete-orphan")
     preorders = db.relationship("Preorder", backref="user", lazy=True, cascade="all, delete-orphan")
@@ -31,7 +31,7 @@ class User(db.Model):
             "phone": self.phone,
             "role": self.role,
             "is_active": self.is_active,
-            "created_at": self.created_at.isoformat() if self.created_at else None
+            "created_at": self.created_at.isoformat() if self.created_at else None,
         }
 
 
@@ -48,19 +48,28 @@ class Cafe(db.Model):
     opening_hours = db.Column(db.String(100), nullable=False)
     crowd_density = db.Column(
         db.Enum("LOW", "MODERATE", "FULL", name="crowd_level_enum", schema="cafepulse", create_type=False),
-        nullable=True
+        nullable=True,
     )
     is_active = db.Column(db.Boolean, default=True)
     created_at = db.Column(db.DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
-    updated_at = db.Column(db.DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
+    updated_at = db.Column(
+        db.DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+    )
 
-    # Relationships
     amenities = db.relationship("CafeAmenity", backref="cafe", uselist=False, cascade="all, delete-orphan")
     reviews = db.relationship("Review", backref="cafe", lazy=True, cascade="all, delete-orphan")
     menu_items = db.relationship("MenuItem", backref="cafe", lazy=True, cascade="all, delete-orphan")
     preorders = db.relationship("Preorder", backref="cafe", lazy=True, cascade="all, delete-orphan")
 
-    def to_dict(self, include_reviews=False):
+    def to_dict(self, include_reviews=False, extra_meta=None, review_names=None):
+        revs = self.reviews or []
+        avg_rating = (
+            round(sum(r.rating for r in revs) / len(revs), 1)
+            if len(revs) > 0
+            else None
+        )
         data = {
             "id": self.id,
             "owner_id": self.owner_id,
@@ -71,13 +80,20 @@ class Cafe(db.Model):
             "opening_hours": self.opening_hours,
             "crowd_density": self.crowd_density,
             "is_active": self.is_active,
+            "rating": avg_rating,
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
             "amenities": self.amenities.to_dict() if self.amenities else None,
-            "total_reviews": len(self.reviews) if self.reviews else 0
+            "total_reviews": len(revs),
         }
+        if extra_meta:
+            data.update(extra_meta)
         if include_reviews:
-            data["reviews"] = [r.to_dict() for r in self.reviews]
+            names_map = review_names or {}
+            data["reviews"] = [
+                r.to_dict(reviewer_name=names_map.get(r.id))
+                for r in sorted(revs, key=lambda x: x.created_at or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
+            ]
         return data
 
 
@@ -86,7 +102,12 @@ class CafeAmenity(db.Model):
     __table_args__ = {"schema": "cafepulse"}
 
     id = db.Column(db.Integer, primary_key=True)
-    cafe_id = db.Column(db.Integer, db.ForeignKey("cafepulse.cafes.id", ondelete="CASCADE"), nullable=False, unique=True)
+    cafe_id = db.Column(
+        db.Integer,
+        db.ForeignKey("cafepulse.cafes.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+    )
     wifi_speed_mbps = db.Column(db.Integer)
     wifi_stability = db.Column(
         db.Enum("POOR", "FAIR", "EXCELLENT", name="wifi_stability_enum", schema="cafepulse", create_type=False)
@@ -113,7 +134,7 @@ class CafeAmenity(db.Model):
             "has_outdoor": self.has_outdoor,
             "has_prayer_room": self.has_prayer_room,
             "air_conditioned": self.air_conditioned,
-            "updated_at": self.updated_at.isoformat() if self.updated_at else None
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
         }
 
 
@@ -122,7 +143,7 @@ class Review(db.Model):
     __table_args__ = {"schema": "cafepulse"}
 
     id = db.Column(db.Integer, primary_key=True)
-    user_id = db.Column(db.Integer, db.ForeignKey("cafepulse.users.id", ondelete="CASCADE"), nullable=False)
+    user_id = db.Column(db.Integer, db.ForeignKey("cafepulse.users.id", ondelete="CASCADE"), nullable=True)
     cafe_id = db.Column(db.Integer, db.ForeignKey("cafepulse.cafes.id", ondelete="CASCADE"), nullable=False)
     rating = db.Column(db.Integer, nullable=False)
     comment = db.Column(db.Text)
@@ -132,16 +153,20 @@ class Review(db.Model):
     )
     created_at = db.Column(db.DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
-    def to_dict(self):
+    def to_dict(self, reviewer_name=None):
+        resolved_name = reviewer_name
+        if not resolved_name and self.user_id and self.user:
+            resolved_name = self.user.name
         return {
             "id": self.id,
             "user_id": self.user_id,
             "cafe_id": self.cafe_id,
+            "reviewer_name": resolved_name or (f"Kontributor #{self.user_id}" if self.user_id else "Pengunjung CafePulse"),
             "rating": self.rating,
             "comment": self.comment,
             "verified_wifi_speed": self.verified_wifi_speed,
             "verified_crowd": self.verified_crowd,
-            "created_at": self.created_at.isoformat() if self.created_at else None
+            "created_at": self.created_at.isoformat() if self.created_at else None,
         }
 
 
@@ -154,7 +179,7 @@ class MenuItem(db.Model):
     name = db.Column(db.String(150), nullable=False)
     category = db.Column(
         db.Enum("COFFEE", "NON_COFFEE", "MEAL", "SNACK", "DESSERT", name="menu_category_enum", schema="cafepulse", create_type=False),
-        nullable=False
+        nullable=False,
     )
     price = db.Column(db.Numeric(10, 2), nullable=False)
     description = db.Column(db.Text)
@@ -170,7 +195,7 @@ class MenuItem(db.Model):
             "price": float(self.price) if self.price is not None else 0.0,
             "description": self.description,
             "is_available": self.is_available,
-            "created_at": self.created_at.isoformat() if self.created_at else None
+            "created_at": self.created_at.isoformat() if self.created_at else None,
         }
 
 
@@ -186,7 +211,7 @@ class Preorder(db.Model):
     total_amount = db.Column(db.Numeric(12, 2), nullable=False)
     workflow_status = db.Column(
         db.Enum("QUEUED", "BREWING", "READY_FOR_PICKUP", "COMPLETED", "CANCELLED", name="order_workflow_enum", schema="cafepulse", create_type=False),
-        default="QUEUED"
+        default="QUEUED",
     )
     created_at = db.Column(db.DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     updated_at = db.Column(db.DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
@@ -204,7 +229,7 @@ class Preorder(db.Model):
             "workflow_status": self.workflow_status,
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
-            "items": [item.to_dict() for item in self.items]
+            "items": [item.to_dict() for item in self.items],
         }
 
 
@@ -231,6 +256,5 @@ class OrderItem(db.Model):
             "quantity": self.quantity,
             "unit_price": float(self.unit_price) if self.unit_price is not None else 0.0,
             "subtotal": float(self.subtotal) if self.subtotal is not None else 0.0,
-            "notes": self.notes
+            "notes": self.notes,
         }
-    comment = db.Column(db.Text)
