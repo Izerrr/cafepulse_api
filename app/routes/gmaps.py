@@ -1,5 +1,10 @@
+import os
+from datetime import datetime, timezone
+
 from flask import Blueprint, current_app, jsonify, request
-from app.models.cafe import Cafe
+from app.extensions import db
+from app.models.cafe import Cafe, SiteEvent
+from app.services.auth_service import enforce_write_auth, is_table_available
 from app.services.gmaps_service import calculate_distance_meters, parse_google_maps_url
 from app.services.schema_compat import find_existing_cafe_id_by_place_id
 
@@ -38,7 +43,24 @@ def find_duplicate_cafe(name: str, lat: float, lng: float, google_place_id: str 
 
 @gmaps_bp.route("/parse", methods=["POST"])
 def parse_gmaps_link():
+    auth_err = enforce_write_auth(curator_only=True)
+    if auth_err:
+        return auth_err
     try:
+        # Optional daily parse quota guard when site_events table is available
+        daily_limit = int(os.getenv("GMAPS_DAILY_PARSE_LIMIT", "60") or "60")
+        if daily_limit > 0 and is_table_available("site_events"):
+            today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+            used_today = SiteEvent.query.filter(
+                SiteEvent.event_type == "gmaps_parse",
+                SiteEvent.created_at >= today_start,
+            ).count()
+            if used_today >= daily_limit:
+                return jsonify({
+                    "status": "error",
+                    "message": f"Batas harian parser Google Maps ({daily_limit}/hari) tercapai.",
+                }), 429
+
         data = request.get_json(silent=True) or {}
         raw_url = (data.get("url") or "").strip()
         if not raw_url:
@@ -55,6 +77,13 @@ def parse_gmaps_link():
                 "message": err or "Tautan Google Maps tidak dapat diurai.",
                 "error": err or "Tautan Google Maps tidak dapat diurai.",
             }), 422
+
+        if is_table_available("site_events"):
+            try:
+                db.session.add(SiteEvent(event_type="gmaps_parse", event_metadata={"source": "admin"}))
+                db.session.commit()
+            except Exception:
+                db.session.rollback()
 
         existing = find_duplicate_cafe(
             candidate["name"],

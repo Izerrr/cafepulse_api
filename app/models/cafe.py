@@ -63,7 +63,7 @@ class Cafe(db.Model):
     menu_items = db.relationship("MenuItem", backref="cafe", lazy=True, cascade="all, delete-orphan")
     preorders = db.relationship("Preorder", backref="cafe", lazy=True, cascade="all, delete-orphan")
 
-    def to_dict(self, include_reviews=False, extra_meta=None, review_names=None):
+    def to_dict(self, include_reviews=False, extra_meta=None, review_names=None, amenity_extra=None):
         revs = self.reviews or []
         avg_rating = (
             round(sum(r.rating for r in revs) / len(revs), 1)
@@ -83,7 +83,9 @@ class Cafe(db.Model):
             "rating": avg_rating,
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
-            "amenities": self.amenities.to_dict() if self.amenities else None,
+            "amenities": (
+                self.amenities.to_dict(extra_meta=amenity_extra) if self.amenities else None
+            ),
             "total_reviews": len(revs),
         }
         if extra_meta:
@@ -123,8 +125,8 @@ class CafeAmenity(db.Model):
     air_conditioned = db.Column(db.Boolean, default=True)
     updated_at = db.Column(db.DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
-    def to_dict(self):
-        return {
+    def to_dict(self, extra_meta=None):
+        data = {
             "id": self.id,
             "cafe_id": self.cafe_id,
             "wifi_speed_mbps": self.wifi_speed_mbps,
@@ -136,6 +138,9 @@ class CafeAmenity(db.Model):
             "air_conditioned": self.air_conditioned,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
         }
+        if extra_meta:
+            data.update(extra_meta)
+        return data
 
 
 class Review(db.Model):
@@ -257,4 +262,90 @@ class OrderItem(db.Model):
             "unit_price": float(self.unit_price) if self.unit_price is not None else 0.0,
             "subtotal": float(self.subtotal) if self.subtotal is not None else 0.0,
             "notes": self.notes,
+        }
+
+
+class CafeSuggestion(db.Model):
+    __tablename__ = "cafe_suggestions"
+    __table_args__ = {"schema": "cafepulse"}
+
+    id = db.Column(db.Integer, primary_key=True)
+    maps_url = db.Column(db.Text, nullable=False)
+    note = db.Column(db.Text, nullable=True)
+    submitter_name = db.Column(db.String(100), nullable=True)
+    ip_hash = db.Column(db.String(64), nullable=True)
+    status = db.Column(db.String(20), nullable=False, default="pending")
+    created_at = db.Column(db.DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "maps_url": self.maps_url,
+            "note": self.note,
+            "submitter_name": self.submitter_name,
+            "status": self.status,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+class AppSetting(db.Model):
+    __tablename__ = "app_settings"
+    __table_args__ = {"schema": "cafepulse"}
+
+    key = db.Column(db.String(80), primary_key=True)
+    value = db.Column(db.JSON, nullable=False, default=dict)
+    updated_at = db.Column(db.DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    updated_by = db.Column(db.String(150), nullable=True)
+
+    def to_dict(self):
+        return {
+            "key": self.key,
+            "value": self.value,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+            "updated_by": self.updated_by,
+        }
+
+
+class SiteEvent(db.Model):
+    __tablename__ = "site_events"
+    __table_args__ = {"schema": "cafepulse"}
+
+    id = db.Column(db.Integer, primary_key=True)
+    event_type = db.Column(db.String(50), nullable=False)
+    cafe_id = db.Column(db.Integer, db.ForeignKey("cafepulse.cafes.id", ondelete="SET NULL"), nullable=True)
+    ip_hash = db.Column(db.String(64), nullable=True)
+    event_metadata = db.Column("metadata", db.JSON, nullable=True)
+    created_at = db.Column(db.DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "event_type": self.event_type,
+            "cafe_id": self.cafe_id,
+            "metadata": self.event_metadata,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+class AuditLog(db.Model):
+    __tablename__ = "audit_logs"
+    __table_args__ = {"schema": "cafepulse"}
+
+    id = db.Column(db.Integer, primary_key=True)
+    actor = db.Column(db.String(150), nullable=False)
+    action = db.Column(db.String(80), nullable=False)
+    entity_type = db.Column(db.String(60), nullable=False)
+    entity_id = db.Column(db.String(60), nullable=True)
+    summary = db.Column(db.Text, nullable=True)
+    created_at = db.Column(db.DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "actor": self.actor,
+            "action": self.action,
+            "entity_type": self.entity_type,
+            "entity_id": self.entity_id,
+            "summary": self.summary,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
         }

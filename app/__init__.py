@@ -7,11 +7,29 @@ from app.extensions import db
 from app.routes.main import main_bp
 from app.routes.cafes import cafe_bp
 from app.routes.gmaps import gmaps_bp
+from app.routes.public import public_bp
+from app.routes.admin import admin_bp
 
 load_dotenv()
 
 ALLOWED_CORS_METHODS = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
 ALLOWED_CORS_HEADERS = "Content-Type, Authorization, X-CafePulse-Pin"
+
+
+def _resolve_cors_origin(method: str) -> str:
+    raw_allowed = os.getenv("ALLOWED_ORIGINS", "").strip()
+    if not raw_allowed:
+        return "*"
+    allowed = {o.strip().rstrip("/") for o in raw_allowed.split(",") if o.strip()}
+    req_origin = (request.headers.get("Origin") or "").strip().rstrip("/")
+    if method == "GET" and "*" in allowed:
+        return "*"
+    if req_origin in allowed:
+        return req_origin
+    # For public GET requests without matching Origin, allow reading if no strict lock
+    if method == "GET":
+        return req_origin or "*"
+    return next(iter(allowed)) if allowed else ""
 
 
 def create_app(test_config=None):
@@ -40,19 +58,27 @@ def create_app(test_config=None):
     app.register_blueprint(main_bp)
     app.register_blueprint(cafe_bp)
     app.register_blueprint(gmaps_bp)
+    app.register_blueprint(public_bp)
+    app.register_blueprint(admin_bp)
 
     @app.before_request
     def handle_options():
         if request.method == "OPTIONS":
             res = Response()
-            res.headers["Access-Control-Allow-Origin"] = "*"
+            allow_origin = _resolve_cors_origin(request.headers.get("Access-Control-Request-Method", "OPTIONS"))
+            if allow_origin:
+                res.headers["Access-Control-Allow-Origin"] = allow_origin
+            res.headers["Vary"] = "Origin"
             res.headers["Access-Control-Allow-Methods"] = ALLOWED_CORS_METHODS
             res.headers["Access-Control-Allow-Headers"] = ALLOWED_CORS_HEADERS
             return res
 
     @app.after_request
     def add_cors_headers(response):
-        response.headers["Access-Control-Allow-Origin"] = "*"
+        allow_origin = _resolve_cors_origin(request.method)
+        if allow_origin:
+            response.headers["Access-Control-Allow-Origin"] = allow_origin
+        response.headers["Vary"] = "Origin"
         response.headers["Access-Control-Allow-Methods"] = ALLOWED_CORS_METHODS
         response.headers["Access-Control-Allow-Headers"] = ALLOWED_CORS_HEADERS
         return response

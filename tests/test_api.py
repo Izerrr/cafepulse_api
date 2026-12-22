@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from werkzeug.security import generate_password_hash
 from sqlalchemy import event
 from sqlalchemy.pool import StaticPool
 
@@ -221,7 +222,15 @@ class CafePulseApiTestCase(unittest.TestCase):
             self.assertAlmostEqual(cand["latitude"], -7.5679, places=4)
 
     def test_optional_write_auth_guard(self):
-        with patch.dict(os.environ, {"REQUIRE_WRITE_AUTH": "true", "CURATOR_PIN": "cafepulse2026"}):
+        with patch.dict(
+            os.environ,
+            {
+                "REQUIRE_WRITE_AUTH": "true",
+                "ALLOW_LEGACY_PIN": "true",
+                "CURATOR_PIN": "cafepulse2026",
+                "STAFF_PIN": "staffsolo2026",
+            },
+        ):
             no_auth = self.client.delete("/api/cafes/1")
             self.assertEqual(no_auth.status_code, 401)
             wrong_auth = self.client.delete("/api/cafes/1", headers={"X-CafePulse-Pin": "wrong"})
@@ -230,6 +239,147 @@ class CafePulseApiTestCase(unittest.TestCase):
             self.assertEqual(staff_delete.status_code, 403)
             ok_delete = self.client.delete("/api/cafes/1", headers={"X-CafePulse-Pin": "cafepulse2026"})
             self.assertEqual(ok_delete.status_code, 200)
+
+    def test_admin_jwt_login_and_protected_endpoints(self):
+        pw_hash = generate_password_hash("StrongSoloPass!99")
+        env = {
+            "REQUIRE_WRITE_AUTH": "true",
+            "ADMIN_EMAIL": "admin@cafepulse.test",
+            "ADMIN_PASSWORD_HASH": pw_hash,
+            "ADMIN_SECRET_KEY": "a-very-long-test-secret-key-for-hs256-jwt",
+            "ALLOW_LEGACY_PIN": "false",
+        }
+        with patch.dict(os.environ, env):
+            # Protected routes reject missing token
+            self.assertEqual(self.client.get("/api/admin/analytics").status_code, 401)
+            self.assertEqual(self.client.post("/api/gmaps/parse", json={"url": "https://maps.app.goo.gl/x"}).status_code, 401)
+
+            # Bad password rejected
+            bad = self.client.post(
+                "/api/admin/auth/login",
+                json={"email": "admin@cafepulse.test", "password": "wrong"},
+            )
+            self.assertEqual(bad.status_code, 401)
+
+            # Valid login returns JWT
+            ok = self.client.post(
+                "/api/admin/auth/login",
+                json={"email": "admin@cafepulse.test", "password": "StrongSoloPass!99"},
+            )
+            self.assertEqual(ok.status_code, 200)
+            token = ok.get_json()["token"]
+            headers = {"Authorization": f"Bearer {token}"}
+
+            me = self.client.get("/api/admin/auth/me", headers=headers)
+            self.assertEqual(me.status_code, 200)
+            self.assertEqual(me.get_json()["admin"]["email"], "admin@cafepulse.test")
+
+            analytics = self.client.get("/api/admin/analytics", headers=headers)
+            self.assertEqual(analytics.status_code, 200)
+            self.assertEqual(analytics.get_json()["data"]["total_cafes"], 1)
+
+            health = self.client.get("/api/admin/health", headers=headers)
+            self.assertEqual(health.status_code, 200)
+            self.assertTrue(health.get_json()["data"]["database_ok"])
+
+    def test_suggestions_honeypot_and_rate_limit(self):
+        # Invalid URL rejected
+        bad = self.client.post("/api/suggestions", json={"maps_url": "https://evil.example/foo"})
+        self.assertEqual(bad.status_code, 400)
+
+        # Honeypot returns 201 without storing
+        bot = self.client.post(
+            "/api/suggestions",
+            json={"maps_url": "https://maps.app.goo.gl/botlink", "website": "https://spam.example"},
+        )
+        self.assertEqual(bot.status_code, 201)
+
+        # First 5 real suggestions allowed; 6th returns 429
+        for i in range(5):
+            r = self.client.post(
+                "/api/suggestions",
+                json={"maps_url": f"https://maps.app.goo.gl/valid{i}", "note": "Wi-Fi kencang"},
+            )
+            self.assertEqual(r.status_code, 201)
+        limited = self.client.post(
+            "/api/suggestions",
+            json={"maps_url": "https://maps.app.goo.gl/overflow"},
+        )
+        self.assertEqual(limited.status_code, 429)
+
+    def test_public_settings_events_and_admin_toggle(self):
+        pw_hash = generate_password_hash("TogglePass!99")
+        env = {
+            "REQUIRE_WRITE_AUTH": "true",
+            "ADMIN_EMAIL": "admin@cafepulse.test",
+            "ADMIN_PASSWORD_HASH": pw_hash,
+            "ADMIN_SECRET_KEY": "another-very-long-secret-key-for-settings-test",
+        }
+        with patch.dict(os.environ, env):
+            login = self.client.post(
+                "/api/admin/auth/login",
+                json={"email": "admin@cafepulse.test", "password": "TogglePass!99"},
+            )
+            headers = {"Authorization": f"Bearer {login.get_json()['token']}"}
+
+            # Record public event
+            ev = self.client.post("/api/events", json={"event_type": "open_cafe_detail", "cafe_id": 1})
+            self.assertEqual(ev.status_code, 201)
+
+            # Disable public reviews via admin settings
+            upd = self.client.put(
+                "/api/admin/settings",
+                headers=headers,
+                json={"public_reviews_enabled": False, "hero_announcement": "Kurasi 20 kafe Solo"},
+            )
+            self.assertEqual(upd.status_code, 200)
+
+            pub = self.client.get("/api/public/settings")
+            self.assertEqual(pub.status_code, 200)
+            self.assertFalse(pub.get_json()["data"]["public_reviews_enabled"])
+            self.assertEqual(pub.get_json()["data"]["hero_announcement"], "Kurasi 20 kafe Solo")
+
+            # Public review POST now blocked with 403
+            blocked_rev = self.client.post(
+                "/api/cafes/1/reviews",
+                json={"rating": 5, "comment": "Tes diblokir"},
+            )
+            self.assertEqual(blocked_rev.status_code, 403)
+
+    def test_admin_moderate_cafe_and_audit_logs(self):
+        pw_hash = generate_password_hash("ModPass!99")
+        env = {
+            "REQUIRE_WRITE_AUTH": "true",
+            "ADMIN_EMAIL": "admin@cafepulse.test",
+            "ADMIN_PASSWORD_HASH": pw_hash,
+            "ADMIN_SECRET_KEY": "another-very-long-secret-key-for-mod-test",
+        }
+        with patch.dict(os.environ, env):
+            login = self.client.post(
+                "/api/admin/auth/login",
+                json={"email": "admin@cafepulse.test", "password": "ModPass!99"},
+            )
+            headers = {"Authorization": f"Bearer {login.get_json()['token']}"}
+
+            mod = self.client.patch(
+                "/api/admin/cafes/1/moderate",
+                headers=headers,
+                json={"moderation_status": "pending"},
+            )
+            self.assertEqual(mod.status_code, 200)
+
+            # Should appear in audit logs
+            logs = self.client.get("/api/admin/audit-logs", headers=headers)
+            self.assertEqual(logs.status_code, 200)
+            self.assertGreaterEqual(len(logs.get_json()["data"]), 1)
+
+            # Re-approve cafe
+            approve = self.client.patch(
+                "/api/admin/cafes/1/moderate",
+                headers=headers,
+                json={"moderation_status": "audited"},
+            )
+            self.assertEqual(approve.status_code, 200)
 
 
 if __name__ == "__main__":

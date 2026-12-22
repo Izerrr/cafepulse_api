@@ -17,7 +17,7 @@ def index():
             "health_check": "GET /",
             "db_check": "GET /db-check",
             "list_cafes": "GET /api/cafes",
-            "cafe_detail": "GET /api/cafes/<int:cafe_id>",
+            "cafe_detail": "GET /api/cafes/<id_or_slug>",
             "create_cafe": "POST /api/cafes",
             "import_gmaps": "POST /api/cafes/import-gmaps",
             "update_cafe": "PUT or PATCH /api/cafes/<int:cafe_id>",
@@ -25,6 +25,14 @@ def index():
             "list_reviews": "GET /api/cafes/<int:cafe_id>/reviews",
             "create_review": "POST /api/cafes/<int:cafe_id>/reviews",
             "parse_gmaps": "POST /api/gmaps/parse",
+            "public_settings": "GET /api/public/settings",
+            "create_suggestion": "POST /api/suggestions",
+            "record_event": "POST /api/events",
+            "admin_login": "POST /api/admin/auth/login",
+            "admin_analytics": "GET /api/admin/analytics",
+            "admin_audit_queue": "GET /api/admin/audit-queue",
+            "admin_settings": "GET or PUT /api/admin/settings",
+            "admin_health": "GET /api/admin/health",
         },
     }), 200
 

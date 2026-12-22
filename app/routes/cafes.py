@@ -8,17 +8,27 @@ from sqlalchemy.orm import joinedload, selectinload
 from app.extensions import db
 from app.models.cafe import Cafe, CafeAmenity, Review, User
 from app.routes.gmaps import find_duplicate_cafe
+from app.services.auth_service import (
+    enforce_write_auth,
+    get_app_setting,
+    get_current_actor_label,
+    log_audit,
+    slugify_cafe,
+)
 from app.services.gmaps_service import (
     extract_district,
     infer_place_category,
     parse_google_maps_url,
 )
 from app.services.schema_compat import (
+    fetch_amenity_extra_map,
     fetch_cafe_extra_map,
     fetch_review_names_map,
+    find_existing_cafe_id_by_slug,
     get_cafe_columns,
     has_reviewer_name_column,
     is_review_user_id_nullable,
+    save_amenity_extra,
     save_cafe_extra,
 )
 
@@ -35,6 +45,11 @@ PLUG_SCORE_ALIASES = {"MODERATE": "LIMITED"}
 
 VALID_NOISE_LEVEL = {"QUIET", "MODERATE", "NOISY"}
 VALID_CATEGORIES = {"CAFE", "WARKOP", "RESTO"}
+VALID_CLUSTERS = {"SPECIALTY_COFFEE", "WARKOP_WEDANGAN", "COFFEE_EATERY", "COWORKING_STUDY"}
+VALID_MODERATION = {"pending", "audited", "rejected"}
+VALID_WIFI_POLICIES = {"FREE", "VOUCHER", "TIME_LIMITED"}
+VALID_SEATING_TYPES = {"SOFA", "WOODEN", "BAR", "OUTDOOR", "MIXED"}
+VALID_PRICE_TIERS = {"BUDGET", "MID", "PREMIUM"}
 
 
 def _normalize_enum(raw_value, valid_set, aliases=None, field_name="field"):
@@ -60,48 +75,27 @@ def _parse_decimal(raw_val, field_name, min_val, max_val):
 
 
 def _check_write_auth(curator_only=False):
-    """
-    Optional write guard controlled by REQUIRE_WRITE_AUTH=true or API_WRITE_KEY.
-    Allows seamless operation in open lab mode while enabling real enforcement in production.
-    """
-    require_auth = os.getenv("REQUIRE_WRITE_AUTH", "false").strip().lower() == "true"
-    api_write_key = os.getenv("API_WRITE_KEY", "").strip()
-    if not require_auth and not api_write_key:
-        return None
+    return enforce_write_auth(curator_only=curator_only)
 
-    curator_pin = os.getenv("CURATOR_PIN", "cafepulse2026").strip()
-    staff_pin = os.getenv("STAFF_PIN", "staffsolo2026").strip()
 
-    provided_pin = (request.headers.get("X-CafePulse-Pin") or "").strip()
-    auth_header = (request.headers.get("Authorization") or "").strip()
-    bearer_token = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
-    credential = provided_pin or bearer_token
-
-    if not credential:
-        return jsonify({
-            "status": "error",
-            "message": "Otorisasi diperlukan. Sertakan header X-CafePulse-Pin yang valid.",
-        }), 401
-
-    allowed_tokens = {t for t in (curator_pin, api_write_key) if t}
-    if not curator_only and staff_pin:
-        allowed_tokens.add(staff_pin)
-
-    if credential not in allowed_tokens:
-        return jsonify({
-            "status": "error",
-            "message": "PIN atau kredensial otorisasi tidak memiliki hak akses untuk operasi ini.",
-        }), 403
-
-    return None
+def _generate_unique_slug(name: str, district: str | None = None) -> str:
+    base = slugify_cafe(name, district)
+    candidate = base
+    suffix = 2
+    while find_existing_cafe_id_by_slug(candidate) is not None and suffix < 50:
+        candidate = f"{base}-{suffix}"
+        suffix += 1
+    return candidate
 
 
 def _build_cafe_dict(cafe: Cafe, include_reviews: bool = False):
     extra_map = fetch_cafe_extra_map([cafe.id])
+    amenity_extra_map = fetch_amenity_extra_map([cafe.id])
     review_names = fetch_review_names_map([r.id for r in (cafe.reviews or [])]) if include_reviews else None
     return cafe.to_dict(
         include_reviews=include_reviews,
         extra_meta=extra_map.get(cafe.id),
+        amenity_extra=amenity_extra_map.get(cafe.id),
         review_names=review_names,
     )
 
@@ -138,9 +132,25 @@ def get_cafes():
             if "category" in get_cafe_columns():
                 query = query.filter(text("cafepulse.cafes.category = :cat")).params(cat=norm_cat)
 
+        cluster = (request.args.get("cluster") or "").strip()
+        if cluster and cluster.upper() != "ALL":
+            norm_cluster, err = _normalize_enum(cluster, VALID_CLUSTERS, field_name="cluster")
+            if err:
+                return jsonify({"status": "error", "message": err}), 400
+            if "cluster" in get_cafe_columns():
+                query = query.filter(text("cafepulse.cafes.cluster = :cluster")).params(cluster=norm_cluster)
+
+        if "moderation_status" in get_cafe_columns() and request.args.get("include_unverified") != "true":
+            query = query.filter(text("cafepulse.cafes.moderation_status = 'audited'"))
+
         cafes = query.order_by(Cafe.id.asc()).all()
-        extra_map = fetch_cafe_extra_map([c.id for c in cafes])
-        data = [c.to_dict(extra_meta=extra_map.get(c.id)) for c in cafes]
+        ids = [c.id for c in cafes]
+        extra_map = fetch_cafe_extra_map(ids)
+        amenity_extra_map = fetch_amenity_extra_map(ids)
+        data = [
+            c.to_dict(extra_meta=extra_map.get(c.id), amenity_extra=amenity_extra_map.get(c.id))
+            for c in cafes
+        ]
 
         return jsonify({
             "status": "success",
@@ -155,10 +165,22 @@ def get_cafes():
         }), 500
 
 
-# 2. READ ONE (GET /api/cafes/<int:cafe_id>)
-@cafe_bp.route("/<int:cafe_id>", methods=["GET"])
-def get_cafe(cafe_id):
+# 2. READ ONE BY ID OR SLUG (GET /api/cafes/<cafe_ref>)
+@cafe_bp.route("/<cafe_ref>", methods=["GET"])
+def get_cafe(cafe_ref):
     try:
+        cafe_id = None
+        if str(cafe_ref).isdigit():
+            cafe_id = int(cafe_ref)
+        else:
+            cafe_id = find_existing_cafe_id_by_slug(str(cafe_ref).strip().lower())
+
+        if cafe_id is None:
+            return jsonify({
+                "status": "error",
+                "message": f"Kafe '{cafe_ref}' tidak ditemukan",
+            }), 404
+
         cafe = (
             Cafe.query.options(
                 joinedload(Cafe.amenities),
@@ -170,7 +192,7 @@ def get_cafe(cafe_id):
         if not cafe:
             return jsonify({
                 "status": "error",
-                "message": f"Kafe dengan ID {cafe_id} tidak ditemukan",
+                "message": f"Kafe '{cafe_ref}' tidak ditemukan",
             }), 404
 
         return jsonify({
@@ -307,12 +329,49 @@ def _create_cafe_from_payload(data: dict):
         "google_place_id": google_place_id,
         "google_maps_url": google_maps_url,
     }
+    if "slug" in get_cafe_columns():
+        extra_payload["slug"] = (data.get("slug") or "").strip().lower() or _generate_unique_slug(name, district)
+    if data.get("cluster"):
+        cluster_val, cluster_err = _normalize_enum(data.get("cluster"), VALID_CLUSTERS, field_name="cluster")
+        if cluster_err:
+            return jsonify({"status": "error", "message": cluster_err}), 400
+        extra_payload["cluster"] = cluster_val
+    if data.get("moderation_status"):
+        mod_val = str(data.get("moderation_status")).strip().lower()
+        if mod_val not in VALID_MODERATION:
+            return jsonify({"status": "error", "message": "moderation_status tidak valid."}), 400
+        extra_payload["moderation_status"] = mod_val
+        if mod_val == "audited":
+            extra_payload["last_audited_at"] = datetime.now(timezone.utc)
+    else:
+        extra_payload["last_audited_at"] = datetime.now(timezone.utc)
     if data.get("google_rating") is not None:
         extra_payload["google_rating"] = data["google_rating"]
     if data.get("google_total_reviews") is not None:
         extra_payload["google_total_reviews"] = int(data["google_total_reviews"])
     save_cafe_extra(new_cafe.id, extra_payload)
 
+    if amenities_data and isinstance(amenities_data, dict):
+        amenity_extra = {}
+        if amenities_data.get("wifi_policy"):
+            wp, err = _normalize_enum(amenities_data["wifi_policy"], VALID_WIFI_POLICIES, field_name="wifi_policy")
+            if err:
+                return jsonify({"status": "error", "message": err}), 400
+            amenity_extra["wifi_policy"] = wp
+        if amenities_data.get("seating_type"):
+            st, err = _normalize_enum(amenities_data["seating_type"], VALID_SEATING_TYPES, field_name="seating_type")
+            if err:
+                return jsonify({"status": "error", "message": err}), 400
+            amenity_extra["seating_type"] = st
+        if amenities_data.get("price_tier"):
+            pt, err = _normalize_enum(amenities_data["price_tier"], VALID_PRICE_TIERS, field_name="price_tier")
+            if err:
+                return jsonify({"status": "error", "message": err}), 400
+            amenity_extra["price_tier"] = pt
+        if amenity_extra:
+            save_amenity_extra(new_cafe.id, amenity_extra)
+
+    log_audit(get_current_actor_label(), "create_cafe", "cafe", new_cafe.id, f"Menambahkan '{name}'")
     db.session.commit()
     return jsonify({
         "status": "success",
@@ -519,8 +578,41 @@ def update_cafe(cafe_id):
             extra_updates["google_maps_url"] = data["google_maps_url"]
         if "google_place_id" in data or "place_id" in data:
             extra_updates["google_place_id"] = data.get("google_place_id") or data.get("place_id")
+        if "cluster" in data and data["cluster"] is not None:
+            cl, err = _normalize_enum(data["cluster"], VALID_CLUSTERS, field_name="cluster")
+            if err:
+                return jsonify({"status": "error", "message": err}), 400
+            extra_updates["cluster"] = cl
+        if "moderation_status" in data and data["moderation_status"] is not None:
+            ms = str(data["moderation_status"]).strip().lower()
+            if ms not in VALID_MODERATION:
+                return jsonify({"status": "error", "message": "moderation_status tidak valid."}), 400
+            extra_updates["moderation_status"] = ms
+            if ms == "audited":
+                extra_updates["last_audited_at"] = datetime.now(timezone.utc)
         save_cafe_extra(cafe.id, extra_updates)
 
+        if amenities_data and isinstance(amenities_data, dict):
+            amenity_extra = {}
+            if amenities_data.get("wifi_policy"):
+                wp, err = _normalize_enum(amenities_data["wifi_policy"], VALID_WIFI_POLICIES, field_name="wifi_policy")
+                if err:
+                    return jsonify({"status": "error", "message": err}), 400
+                amenity_extra["wifi_policy"] = wp
+            if amenities_data.get("seating_type"):
+                st, err = _normalize_enum(amenities_data["seating_type"], VALID_SEATING_TYPES, field_name="seating_type")
+                if err:
+                    return jsonify({"status": "error", "message": err}), 400
+                amenity_extra["seating_type"] = st
+            if amenities_data.get("price_tier"):
+                pt, err = _normalize_enum(amenities_data["price_tier"], VALID_PRICE_TIERS, field_name="price_tier")
+                if err:
+                    return jsonify({"status": "error", "message": err}), 400
+                amenity_extra["price_tier"] = pt
+            if amenity_extra:
+                save_amenity_extra(cafe.id, amenity_extra)
+
+        log_audit(get_current_actor_label(), "update_cafe", "cafe", cafe.id, f"Memperbarui '{cafe.name}'")
         db.session.commit()
         return jsonify({
             "status": "success",
@@ -553,6 +645,7 @@ def delete_cafe(cafe_id):
 
         cafe_name = cafe.name
         db.session.delete(cafe)
+        log_audit(get_current_actor_label(), "delete_cafe", "cafe", cafe_id, f"Menghapus '{cafe_name}'")
         db.session.commit()
         return jsonify({
             "status": "success",
@@ -606,6 +699,12 @@ def get_cafe_reviews(cafe_id):
 @cafe_bp.route("/<int:cafe_id>/reviews", methods=["POST"])
 def create_cafe_review(cafe_id):
     try:
+        if get_app_setting("public_reviews_enabled", True) is False:
+            return jsonify({
+                "status": "error",
+                "message": "Pengiriman ulasan sedang dinonaktifkan sementara oleh admin.",
+            }), 403
+
         cafe = Cafe.query.options(joinedload(Cafe.amenities), selectinload(Cafe.reviews)).filter_by(
             id=cafe_id, is_active=True
         ).first()
@@ -616,6 +715,8 @@ def create_cafe_review(cafe_id):
             }), 404
 
         data = request.get_json(silent=True) or {}
+        if str(data.get("website") or "").strip():
+            return jsonify({"status": "success", "message": "Ulasan diterima."}), 201
         try:
             rating = int(data.get("rating", 0))
         except (TypeError, ValueError):

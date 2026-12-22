@@ -143,7 +143,7 @@ def _validate_public_host(hostname: str) -> None:
             raise ValueError("Host mengarah ke jaringan privat/lokal yang dilarang.")
 
 
-def fetch_gmaps_with_safe_redirects(start_url: str, max_hops: int = 6) -> Tuple[str, str]:
+def fetch_gmaps_with_safe_redirects(start_url: str, max_hops: int = 4) -> Tuple[str, str]:
     """Follow Google Maps redirects manually while validating every hop against SSRF."""
     current_url = start_url
     opener = urllib.request.build_opener(_NoRedirectHandler())
@@ -165,7 +165,7 @@ def fetch_gmaps_with_safe_redirects(start_url: str, max_hops: int = 6) -> Tuple[
             method="GET",
         )
         try:
-            with opener.open(req, timeout=8) as resp:
+            with opener.open(req, timeout=4) as resp:
                 status = getattr(resp, "status", 200)
                 if status in (301, 302, 303, 307, 308):
                     location = resp.headers.get("Location")
