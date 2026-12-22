@@ -108,10 +108,18 @@ def get_cafes():
         search = (request.args.get("q") or "").strip()
         category = (request.args.get("category") or "").strip()
 
+        include_unverified = request.args.get("include_unverified") == "true"
+        if include_unverified:
+            auth_err = enforce_write_auth(curator_only=True, always_require=True)
+            if auth_err:
+                return auth_err
+
         query = Cafe.query.options(
             joinedload(Cafe.amenities),
             selectinload(Cafe.reviews),
-        ).filter(Cafe.is_active == True)
+        )
+        if not include_unverified:
+            query = query.filter(Cafe.is_active == True)
 
         if crowd and crowd.strip().upper() != "ALL":
             normalized_crowd, err = _normalize_enum(
@@ -142,7 +150,6 @@ def get_cafes():
             if "cluster" in cafe_cols:
                 query = query.filter(text("cafepulse.cafes.cluster = :cluster")).params(cluster=norm_cluster)
 
-        include_unverified = request.args.get("include_unverified") == "true"
         if "moderation_status" in cafe_cols and not include_unverified:
             query = query.filter(text("cafepulse.cafes.moderation_status = 'audited'"))
 
