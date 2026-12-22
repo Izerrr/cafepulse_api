@@ -24,7 +24,7 @@ def _get_table_columns(table_name: str, schema: str = "cafepulse") -> Set[str]:
     if table_name in cached_for_engine:
         return cached_for_engine[table_name]
     try:
-        inspector = inspect(db.engine)
+        inspector = inspect(db.session.connection())
         cols = {col["name"] for col in inspector.get_columns(table_name, schema=schema)}
     except Exception:
         cols = set()
@@ -50,7 +50,7 @@ def has_reviewer_name_column() -> bool:
 
 def is_review_user_id_nullable() -> bool:
     try:
-        inspector = inspect(db.engine)
+        inspector = inspect(db.session.connection())
         for col in inspector.get_columns("reviews", schema="cafepulse"):
             if col["name"] == "user_id":
                 return bool(col.get("nullable", False))
