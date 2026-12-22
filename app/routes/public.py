@@ -35,7 +35,9 @@ def get_public_settings():
         key: get_app_setting(key, default)
         for key, default in PUBLIC_SETTING_DEFAULTS.items()
     }
-    return jsonify({"status": "success", "data": settings}), 200
+    res = jsonify({"status": "success", "data": settings})
+    res.headers["Cache-Control"] = "public, s-maxage=60, stale-while-revalidate=300"
+    return res, 200
 
 
 @public_bp.route("/reviews/recent", methods=["GET"])
@@ -62,7 +64,9 @@ def get_recent_reviews():
             item["cafe_name"] = cafe_name
             data.append(item)
 
-        return jsonify({"status": "success", "total": len(data), "data": data}), 200
+        res = jsonify({"status": "success", "total": len(data), "data": data})
+        res.headers["Cache-Control"] = "public, s-maxage=30, stale-while-revalidate=120"
+        return res, 200
     except Exception:
         current_app.logger.exception("Gagal mengambil ulasan terbaru")
         return jsonify({"status": "error", "message": "Gagal mengambil ulasan terbaru."}), 500

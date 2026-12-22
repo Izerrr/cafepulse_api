@@ -125,11 +125,13 @@ def get_cafes():
             pattern = f"%{search}%"
             query = query.filter(or_(Cafe.name.ilike(pattern), Cafe.address.ilike(pattern)))
 
+        cafe_cols = get_cafe_columns()
+
         if category and category.upper() != "ALL":
             norm_cat, err = _normalize_enum(category, VALID_CATEGORIES, field_name="category")
             if err:
                 return jsonify({"status": "error", "message": err}), 400
-            if "category" in get_cafe_columns():
+            if "category" in cafe_cols:
                 query = query.filter(text("cafepulse.cafes.category = :cat")).params(cat=norm_cat)
 
         cluster = (request.args.get("cluster") or "").strip()
@@ -137,10 +139,11 @@ def get_cafes():
             norm_cluster, err = _normalize_enum(cluster, VALID_CLUSTERS, field_name="cluster")
             if err:
                 return jsonify({"status": "error", "message": err}), 400
-            if "cluster" in get_cafe_columns():
+            if "cluster" in cafe_cols:
                 query = query.filter(text("cafepulse.cafes.cluster = :cluster")).params(cluster=norm_cluster)
 
-        if "moderation_status" in get_cafe_columns() and request.args.get("include_unverified") != "true":
+        include_unverified = request.args.get("include_unverified") == "true"
+        if "moderation_status" in cafe_cols and not include_unverified:
             query = query.filter(text("cafepulse.cafes.moderation_status = 'audited'"))
 
         cafes = query.order_by(Cafe.id.asc()).all()
@@ -152,11 +155,16 @@ def get_cafes():
             for c in cafes
         ]
 
-        return jsonify({
+        res = jsonify({
             "status": "success",
             "total": len(data),
             "data": data,
-        }), 200
+        })
+        if include_unverified:
+            res.headers["Cache-Control"] = "no-store"
+        else:
+            res.headers["Cache-Control"] = "public, s-maxage=30, stale-while-revalidate=120"
+        return res, 200
     except Exception:
         current_app.logger.exception("Gagal mengambil daftar kafe")
         return jsonify({
@@ -195,10 +203,12 @@ def get_cafe(cafe_ref):
                 "message": f"Kafe '{cafe_ref}' tidak ditemukan",
             }), 404
 
-        return jsonify({
+        res = jsonify({
             "status": "success",
             "data": _build_cafe_dict(cafe, include_reviews=True),
-        }), 200
+        })
+        res.headers["Cache-Control"] = "public, s-maxage=30, stale-while-revalidate=120"
+        return res, 200
     except Exception:
         current_app.logger.exception("Gagal mengambil detail kafe")
         return jsonify({
