@@ -2,9 +2,10 @@ from datetime import datetime, timedelta, timezone
 from flask import Blueprint, current_app, jsonify, request
 
 from app.extensions import db
-from app.models.cafe import CafeSuggestion, SiteEvent
+from app.models.cafe import Cafe, CafeSuggestion, Review, SiteEvent
 from app.services.auth_service import get_app_setting, hash_client_ip, is_table_available
 from app.services.gmaps_service import extract_google_maps_url, is_allowed_gmaps_url
+from app.services.schema_compat import fetch_review_names_map
 
 public_bp = Blueprint("public_extra", __name__, url_prefix="/api")
 
@@ -35,6 +36,36 @@ def get_public_settings():
         for key, default in PUBLIC_SETTING_DEFAULTS.items()
     }
     return jsonify({"status": "success", "data": settings}), 200
+
+
+@public_bp.route("/reviews/recent", methods=["GET"])
+def get_recent_reviews():
+    try:
+        raw_limit = request.args.get("limit", "2")
+        try:
+            limit = max(1, min(10, int(raw_limit)))
+        except (TypeError, ValueError):
+            limit = 2
+
+        rows = (
+            db.session.query(Review, Cafe.name)
+            .join(Cafe, Review.cafe_id == Cafe.id)
+            .filter(Cafe.is_active == True)
+            .order_by(Review.created_at.desc())
+            .limit(limit)
+            .all()
+        )
+        names_map = fetch_review_names_map([r.id for r, _ in rows])
+        data = []
+        for rev, cafe_name in rows:
+            item = rev.to_dict(reviewer_name=names_map.get(rev.id))
+            item["cafe_name"] = cafe_name
+            data.append(item)
+
+        return jsonify({"status": "success", "total": len(data), "data": data}), 200
+    except Exception:
+        current_app.logger.exception("Gagal mengambil ulasan terbaru")
+        return jsonify({"status": "error", "message": "Gagal mengambil ulasan terbaru."}), 500
 
 
 @public_bp.route("/suggestions", methods=["POST"])
