@@ -1,17 +1,19 @@
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from flask import Blueprint, current_app, jsonify, request
 from sqlalchemy import or_, text
 from sqlalchemy.orm import joinedload, selectinload
 
 from app.extensions import db
-from app.models.cafe import Cafe, CafeAmenity, Review, User
+from app.models.cafe import Cafe, CafeAmenity, CrowdReport, Review, User
 from app.routes.gmaps import find_duplicate_cafe
 from app.services.auth_service import (
     enforce_write_auth,
     get_app_setting,
     get_current_actor_label,
+    hash_client_ip,
+    is_table_available,
     log_audit,
     slugify_cafe,
 )
@@ -23,6 +25,7 @@ from app.services.gmaps_service import (
 from app.services.schema_compat import (
     fetch_amenity_extra_map,
     fetch_cafe_extra_map,
+    fetch_live_pulse_map,
     fetch_review_names_map,
     find_existing_cafe_id_by_slug,
     get_cafe_columns,
@@ -50,6 +53,8 @@ VALID_MODERATION = {"pending", "audited", "rejected"}
 VALID_WIFI_POLICIES = {"FREE", "VOUCHER", "TIME_LIMITED"}
 VALID_SEATING_TYPES = {"SOFA", "WOODEN", "BAR", "OUTDOOR", "MIXED"}
 VALID_PRICE_TIERS = {"BUDGET", "MID", "PREMIUM"}
+VALID_SMOKING_AREAS = {"NONE", "OUTDOOR", "INDOOR_SEPARATED", "INDOOR_ALL"}
+VALID_PARKING_INFO = {"MOTOR_ONLY", "CAR_LIMITED", "CAR_SPACIOUS"}
 
 
 def _normalize_enum(raw_value, valid_set, aliases=None, field_name="field"):
@@ -88,15 +93,58 @@ def _generate_unique_slug(name: str, district: str | None = None) -> str:
     return candidate
 
 
+def _extract_amenity_extra(amenities_data: dict):
+    extra = {}
+    if amenities_data.get("wifi_policy"):
+        wp, err = _normalize_enum(amenities_data["wifi_policy"], VALID_WIFI_POLICIES, field_name="wifi_policy")
+        if err:
+            return None, err
+        extra["wifi_policy"] = wp
+    if amenities_data.get("seating_type"):
+        st, err = _normalize_enum(amenities_data["seating_type"], VALID_SEATING_TYPES, field_name="seating_type")
+        if err:
+            return None, err
+        extra["seating_type"] = st
+    if amenities_data.get("price_tier"):
+        pt, err = _normalize_enum(amenities_data["price_tier"], VALID_PRICE_TIERS, field_name="price_tier")
+        if err:
+            return None, err
+        extra["price_tier"] = pt
+    if "has_wifi" in amenities_data:
+        extra["has_wifi"] = bool(amenities_data["has_wifi"])
+    if "has_live_music" in amenities_data:
+        extra["has_live_music"] = bool(amenities_data["has_live_music"])
+    if "live_music_schedule" in amenities_data:
+        sched = str(amenities_data["live_music_schedule"] or "").strip()[:120]
+        extra["live_music_schedule"] = sched or None
+    if amenities_data.get("smoking_area"):
+        sa, err = _normalize_enum(amenities_data["smoking_area"], VALID_SMOKING_AREAS, field_name="smoking_area")
+        if err:
+            return None, err
+        extra["smoking_area"] = sa
+    elif "smoking_area" in amenities_data and amenities_data["smoking_area"] is None:
+        extra["smoking_area"] = None
+    if amenities_data.get("parking_info"):
+        pi, err = _normalize_enum(amenities_data["parking_info"], VALID_PARKING_INFO, field_name="parking_info")
+        if err:
+            return None, err
+        extra["parking_info"] = pi
+    elif "parking_info" in amenities_data and amenities_data["parking_info"] is None:
+        extra["parking_info"] = None
+    return extra, None
+
+
 def _build_cafe_dict(cafe: Cafe, include_reviews: bool = False):
     extra_map = fetch_cafe_extra_map([cafe.id])
     amenity_extra_map = fetch_amenity_extra_map([cafe.id])
+    pulse_map = fetch_live_pulse_map([cafe.id])
     review_names = fetch_review_names_map([r.id for r in (cafe.reviews or [])]) if include_reviews else None
     return cafe.to_dict(
         include_reviews=include_reviews,
         extra_meta=extra_map.get(cafe.id),
         amenity_extra=amenity_extra_map.get(cafe.id),
         review_names=review_names,
+        live_pulse=pulse_map.get(cafe.id),
     )
 
 
@@ -153,12 +201,26 @@ def get_cafes():
         if "moderation_status" in cafe_cols and not include_unverified:
             query = query.filter(text("cafepulse.cafes.moderation_status = 'audited'"))
 
-        cafes = query.order_by(Cafe.id.asc()).all()
+        raw_limit = request.args.get("limit")
+        ordered = query.order_by(Cafe.id.asc())
+        if raw_limit:
+            try:
+                limit_val = max(1, min(500, int(raw_limit)))
+                ordered = ordered.limit(limit_val)
+            except (TypeError, ValueError):
+                return jsonify({"status": "error", "message": "Parameter 'limit' harus berupa angka bulat."}), 400
+
+        cafes = ordered.all()
         ids = [c.id for c in cafes]
         extra_map = fetch_cafe_extra_map(ids)
         amenity_extra_map = fetch_amenity_extra_map(ids)
+        pulse_map = fetch_live_pulse_map(ids)
         data = [
-            c.to_dict(extra_meta=extra_map.get(c.id), amenity_extra=amenity_extra_map.get(c.id))
+            c.to_dict(
+                extra_meta=extra_map.get(c.id),
+                amenity_extra=amenity_extra_map.get(c.id),
+                live_pulse=pulse_map.get(c.id),
+            )
             for c in cafes
         ]
 
@@ -369,22 +431,9 @@ def _create_cafe_from_payload(data: dict):
     save_cafe_extra(new_cafe.id, extra_payload)
 
     if amenities_data and isinstance(amenities_data, dict):
-        amenity_extra = {}
-        if amenities_data.get("wifi_policy"):
-            wp, err = _normalize_enum(amenities_data["wifi_policy"], VALID_WIFI_POLICIES, field_name="wifi_policy")
-            if err:
-                return jsonify({"status": "error", "message": err}), 400
-            amenity_extra["wifi_policy"] = wp
-        if amenities_data.get("seating_type"):
-            st, err = _normalize_enum(amenities_data["seating_type"], VALID_SEATING_TYPES, field_name="seating_type")
-            if err:
-                return jsonify({"status": "error", "message": err}), 400
-            amenity_extra["seating_type"] = st
-        if amenities_data.get("price_tier"):
-            pt, err = _normalize_enum(amenities_data["price_tier"], VALID_PRICE_TIERS, field_name="price_tier")
-            if err:
-                return jsonify({"status": "error", "message": err}), 400
-            amenity_extra["price_tier"] = pt
+        amenity_extra, a_err = _extract_amenity_extra(amenities_data)
+        if a_err:
+            return jsonify({"status": "error", "message": a_err}), 400
         if amenity_extra:
             save_amenity_extra(new_cafe.id, amenity_extra)
 
@@ -610,22 +659,9 @@ def update_cafe(cafe_id):
         save_cafe_extra(cafe.id, extra_updates)
 
         if amenities_data and isinstance(amenities_data, dict):
-            amenity_extra = {}
-            if amenities_data.get("wifi_policy"):
-                wp, err = _normalize_enum(amenities_data["wifi_policy"], VALID_WIFI_POLICIES, field_name="wifi_policy")
-                if err:
-                    return jsonify({"status": "error", "message": err}), 400
-                amenity_extra["wifi_policy"] = wp
-            if amenities_data.get("seating_type"):
-                st, err = _normalize_enum(amenities_data["seating_type"], VALID_SEATING_TYPES, field_name="seating_type")
-                if err:
-                    return jsonify({"status": "error", "message": err}), 400
-                amenity_extra["seating_type"] = st
-            if amenities_data.get("price_tier"):
-                pt, err = _normalize_enum(amenities_data["price_tier"], VALID_PRICE_TIERS, field_name="price_tier")
-                if err:
-                    return jsonify({"status": "error", "message": err}), 400
-                amenity_extra["price_tier"] = pt
+            amenity_extra, a_err = _extract_amenity_extra(amenities_data)
+            if a_err:
+                return jsonify({"status": "error", "message": a_err}), 400
             if amenity_extra:
                 save_amenity_extra(cafe.id, amenity_extra)
 
@@ -825,4 +861,65 @@ def create_cafe_review(cafe_id):
         return jsonify({
             "status": "error",
             "message": "Gagal menyimpan ulasan ke database.",
+        }), 500
+
+
+# 8. 1-TAP LIVE CROWD PULSE CHECK-IN ("Rame Beneran Gak?")
+@cafe_bp.route("/<int:cafe_id>/pulse", methods=["POST"])
+def submit_crowd_pulse(cafe_id):
+    if not is_table_available("crowd_reports"):
+        return jsonify({
+            "status": "error",
+            "message": "Fitur laporan live keramaian belum aktif (migrasi 003 belum dijalankan).",
+        }), 503
+
+    cafe = db.session.get(Cafe, cafe_id)
+    if not cafe or not cafe.is_active:
+        return jsonify({
+            "status": "error",
+            "message": f"Kafe dengan ID {cafe_id} tidak ditemukan.",
+        }), 404
+
+    data = request.get_json(silent=True) or {}
+    status_val, err = _normalize_enum(data.get("status"), VALID_CROWD, CROWD_ALIASES, "status")
+    if err or not status_val:
+        return jsonify({
+            "status": "error",
+            "message": err or "Field 'status' wajib diisi (LOW, MODERATE, FULL).",
+        }), 400
+
+    ip_hash = hash_client_ip(request.remote_addr)
+    try:
+        window_start = datetime.now(timezone.utc) - timedelta(minutes=30)
+        recent = CrowdReport.query.filter(
+            CrowdReport.cafe_id == cafe_id,
+            CrowdReport.ip_hash == ip_hash,
+            CrowdReport.created_at >= window_start,
+        ).first()
+        if recent:
+            return jsonify({
+                "status": "error",
+                "message": "Kamu baru saja melapor keramaian tempat ini. Coba lagi 30 menit lagi.",
+            }), 429
+
+        report = CrowdReport(
+            cafe_id=cafe_id,
+            status=status_val,
+            ip_hash=ip_hash,
+        )
+        db.session.add(report)
+        db.session.commit()
+
+        pulse_map = fetch_live_pulse_map([cafe_id])
+        return jsonify({
+            "status": "success",
+            "message": "Laporan keramaian tercatat.",
+            "live_pulse": pulse_map.get(cafe_id),
+        }), 201
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception("Gagal menyimpan laporan keramaian")
+        return jsonify({
+            "status": "error",
+            "message": "Gagal menyimpan laporan keramaian.",
         }), 500

@@ -10,6 +10,7 @@ from app.models.cafe import (
     AppSetting,
     SiteEvent,
     AuditLog,
+    CrowdReport,
 )
 
 __all__ = [
@@ -24,5 +25,6 @@ __all__ = [
     "AppSetting",
     "SiteEvent",
     "AuditLog",
+    "CrowdReport",
 ]
 

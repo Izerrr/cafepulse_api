@@ -63,7 +63,7 @@ class Cafe(db.Model):
     menu_items = db.relationship("MenuItem", backref="cafe", lazy=True, cascade="all, delete-orphan")
     preorders = db.relationship("Preorder", backref="cafe", lazy=True, cascade="all, delete-orphan")
 
-    def to_dict(self, include_reviews=False, extra_meta=None, review_names=None, amenity_extra=None):
+    def to_dict(self, include_reviews=False, extra_meta=None, review_names=None, amenity_extra=None, live_pulse=None):
         revs = self.reviews or []
         avg_rating = (
             round(sum(r.rating for r in revs) / len(revs), 1)
@@ -87,6 +87,7 @@ class Cafe(db.Model):
                 self.amenities.to_dict(extra_meta=amenity_extra) if self.amenities else None
             ),
             "total_reviews": len(revs),
+            "live_pulse": live_pulse,
         }
         if extra_meta:
             data.update(extra_meta)
@@ -347,5 +348,24 @@ class AuditLog(db.Model):
             "entity_type": self.entity_type,
             "entity_id": self.entity_id,
             "summary": self.summary,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+class CrowdReport(db.Model):
+    __tablename__ = "crowd_reports"
+    __table_args__ = {"schema": "cafepulse"}
+
+    id = db.Column(db.Integer, primary_key=True)
+    cafe_id = db.Column(db.Integer, db.ForeignKey("cafepulse.cafes.id", ondelete="CASCADE"), nullable=False)
+    status = db.Column(db.String(15), nullable=False)
+    ip_hash = db.Column(db.String(64), nullable=True)
+    created_at = db.Column(db.DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "cafe_id": self.cafe_id,
+            "status": self.status,
             "created_at": self.created_at.isoformat() if self.created_at else None,
         }

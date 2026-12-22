@@ -381,6 +381,24 @@ class CafePulseApiTestCase(unittest.TestCase):
             )
             self.assertEqual(approve.status_code, 200)
 
+    def test_crowd_pulse_checkin_rate_limit_and_limit_param(self):
+        # First 1-tap check-in succeeds
+        r1 = self.client.post("/api/cafes/1/pulse", json={"status": "LOW"})
+        self.assertEqual(r1.status_code, 201)
+        pulse = r1.get_json()["live_pulse"]
+        self.assertEqual(pulse["consensus"], "LOW")
+        self.assertEqual(pulse["total_reports"], 1)
+
+        # Duplicate check-in within 30 minutes returns 429
+        r2 = self.client.post("/api/cafes/1/pulse", json={"status": "FULL"})
+        self.assertEqual(r2.status_code, 429)
+
+        # GET /api/cafes?limit=1 includes live_pulse
+        res = self.client.get("/api/cafes?limit=1")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.get_json()["total"], 1)
+        self.assertEqual(res.get_json()["data"][0]["live_pulse"]["consensus"], "LOW")
+
 
 if __name__ == "__main__":
     unittest.main()

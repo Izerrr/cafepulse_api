@@ -21,6 +21,11 @@ AMENITY_EXTRA_FIELDS = (
     "wifi_policy",
     "seating_type",
     "price_tier",
+    "has_wifi",
+    "has_live_music",
+    "live_music_schedule",
+    "smoking_area",
+    "parking_info",
 )
 
 
@@ -198,4 +203,53 @@ def fetch_review_names_map(review_ids: Iterable[int]) -> Dict[int, Optional[str]
         ),
         params,
     ).mappings().all()
-    return {int(r["id"]): r.get("reviewer_name") for r in rows}
+    return {
+        int(r["id"]): r.get("reviewer_name") for r in rows
+    }
+
+
+def fetch_live_pulse_map(cafe_ids: Iterable[int], window_hours: int = 3) -> Dict[int, Dict[str, Any]]:
+    """Aggregate real crowd check-ins within the last `window_hours` per cafe."""
+    from collections import Counter
+    from datetime import datetime, timedelta, timezone
+
+    ids = [int(cid) for cid in cafe_ids]
+    if not ids or not has_table("crowd_reports"):
+        return {}
+
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=window_hours)
+    placeholders = ", ".join(f":id_{idx}" for idx in range(len(ids)))
+    params: Dict[str, Any] = {f"id_{idx}": cid for idx, cid in enumerate(ids)}
+    params["cutoff"] = cutoff
+
+    rows = db.session.execute(
+        text(
+            f"SELECT cafe_id, status, created_at FROM cafepulse.crowd_reports "
+            f"WHERE cafe_id IN ({placeholders}) AND created_at >= :cutoff "
+            f"ORDER BY created_at DESC"
+        ),
+        params,
+    ).mappings().all()
+
+    grouped: Dict[int, list] = {}
+    for row in rows:
+        grouped.setdefault(int(row["cafe_id"]), []).append(row)
+
+    result: Dict[int, Dict[str, Any]] = {}
+    for cid, items in grouped.items():
+        counts = Counter(str(r["status"]).upper() for r in items)
+        majority_status, _ = counts.most_common(1)[0]
+        latest = items[0]["created_at"]
+        latest_iso = latest.isoformat() if hasattr(latest, "isoformat") else str(latest)
+        result[cid] = {
+            "consensus": majority_status,
+            "total_reports": len(items),
+            "counts": {
+                "LOW": counts.get("LOW", 0),
+                "MODERATE": counts.get("MODERATE", 0),
+                "FULL": counts.get("FULL", 0),
+            },
+            "last_reported_at": latest_iso,
+            "window_hours": window_hours,
+        }
+    return result

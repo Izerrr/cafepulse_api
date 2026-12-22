@@ -188,6 +188,13 @@ def admin_analytics():
                 >= today_start
             )
 
+        avg_comp = (
+            round(sum(completeness_scores) / len(completeness_scores), 1)
+            if completeness_scores
+            else 0
+        )
+        low_completeness_count = sum(1 for s in completeness_scores if s < 70)
+
         return jsonify({
             "status": "success",
             "data": {
@@ -198,11 +205,8 @@ def admin_analytics():
                 "total_reviews": total_reviews,
                 "pending_suggestions": pending_suggestions,
                 "avg_wifi_mbps": round(sum(wifi_speeds) / len(wifi_speeds), 1) if wifi_speeds else None,
-                "avg_completeness_pct": (
-                    round(sum(completeness_scores) / len(completeness_scores), 1)
-                    if completeness_scores
-                    else 0
-                ),
+                "avg_completeness_pct": avg_comp,
+                "low_completeness_count": low_completeness_count,
                 "stale_cafes_over_90d": stale_count,
                 "events_last_30d": events_summary,
                 "gmaps_parses_today": gmaps_parses_today,
@@ -335,17 +339,81 @@ def moderate_cafe(cafe_id):
     }), 200
 
 
+@admin_bp.route("/cafes/bulk-moderate", methods=["POST"])
+def bulk_moderate_cafes():
+    auth_err = _require_admin()
+    if auth_err:
+        return auth_err
+
+    data = request.get_json(silent=True) or {}
+    ids = data.get("ids") or []
+    new_status = str(data.get("moderation_status") or "").strip().lower()
+    if not isinstance(ids, list) or not ids:
+        return jsonify({"status": "error", "message": "Field 'ids' wajib berupa list ID kafe."}), 400
+    if new_status not in VALID_MODERATION:
+        return jsonify({"status": "error", "message": "moderation_status tidak valid."}), 400
+
+    cols = get_cafe_columns()
+    updated = 0
+    for raw_id in ids[:100]:
+        try:
+            cid = int(raw_id)
+        except (TypeError, ValueError):
+            continue
+        cafe = db.session.get(Cafe, cid)
+        if not cafe:
+            continue
+        if "moderation_status" in cols:
+            if new_status == "audited" and "last_audited_at" in cols:
+                db.session.execute(
+                    text("UPDATE cafepulse.cafes SET moderation_status = :st, last_audited_at = :ts WHERE id = :cid"),
+                    {"cid": cid, "st": new_status, "ts": datetime.now(timezone.utc)},
+                )
+            else:
+                db.session.execute(
+                    text("UPDATE cafepulse.cafes SET moderation_status = :st WHERE id = :cid"),
+                    {"cid": cid, "st": new_status},
+                )
+        cafe.is_active = new_status == "audited"
+        updated += 1
+
+    log_audit(
+        get_current_actor_label(),
+        "bulk_moderate",
+        "cafe",
+        str(updated),
+        f"Bulk moderasi {updated} kafe -> {new_status}",
+    )
+    db.session.commit()
+    return jsonify({
+        "status": "success",
+        "updated": updated,
+        "message": f"{updated} kafe diperbarui ke status '{new_status}'.",
+    }), 200
+
+
 @admin_bp.route("/reviews", methods=["GET"])
 def admin_list_reviews():
     auth_err = _require_admin()
     if auth_err:
         return auth_err
-    reviews = Review.query.order_by(Review.created_at.desc()).limit(150).all()
-    names_map = fetch_review_names_map([r.id for r in reviews])
+    rows = (
+        db.session.query(Review, Cafe.name)
+        .outerjoin(Cafe, Review.cafe_id == Cafe.id)
+        .order_by(Review.created_at.desc())
+        .limit(150)
+        .all()
+    )
+    names_map = fetch_review_names_map([r.id for r, _ in rows])
+    data = []
+    for r, cafe_name in rows:
+        item = r.to_dict(reviewer_name=names_map.get(r.id))
+        item["cafe_name"] = cafe_name or f"Kafe #{r.cafe_id}"
+        data.append(item)
     return jsonify({
         "status": "success",
-        "total": len(reviews),
-        "data": [r.to_dict(reviewer_name=names_map.get(r.id)) for r in reviews],
+        "total": len(data),
+        "data": data,
     }), 200
 
 
@@ -460,6 +528,7 @@ def admin_health():
                 "app_settings": is_table_available("app_settings"),
                 "site_events": is_table_available("site_events"),
                 "audit_logs": is_table_available("audit_logs"),
+                "crowd_reports": is_table_available("crowd_reports"),
             },
             "cafe_columns_present": sorted(list(get_cafe_columns())),
         },
